@@ -1,0 +1,6 @@
+{
+  "name": "WorkPulse",
+  "description": "Enterprise Multi-Tenant HRMS & Workforce SaaS platform for companies in Pakistan (PKR, Asia/Karachi).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

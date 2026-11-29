@@ -1,0 +1,83 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidTenantId(tenantId) {
+      return tenantId is string && tenantId.size() <= 128 && tenantId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAllowedImage() {
+      return request.resource != null
+        && request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024;
+    }
+
+    function isAllowedDocOrImage() {
+      return request.resource != null
+        && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf')
+        && request.resource.size > 0
+        && request.resource.size <= 10 * 1024 * 1024;
+    }
+
+    function hasActiveTenantClaim(tenantId) {
+      return isSignedIn()
+        && isValidTenantId(tenantId)
+        && request.auth.token.tenantId == tenantId
+        && request.auth.token.memberStatus == 'active';
+    }
+
+    match /tenants/{tenantId}/employees/{employeeUid}/avatars/{fileName} {
+      allow read: if hasActiveTenantClaim(tenantId);
+      allow write: if hasActiveTenantClaim(tenantId)
+        && isAllowedImage()
+        && (
+          request.auth.uid == employeeUid
+          || request.auth.token.role in ['super_admin', 'hr_admin']
+        );
+    }
+
+    match /tenants/{tenantId}/employees/{employeeUid}/{fileName} {
+      allow read: if hasActiveTenantClaim(tenantId)
+        && (
+          request.auth.uid == employeeUid
+          || request.auth.token.role in ['super_admin', 'hr_admin']
+        );
+      allow write: if hasActiveTenantClaim(tenantId)
+        && isAllowedDocOrImage()
+        && (
+          request.auth.uid == employeeUid
+          || request.auth.token.role in ['super_admin', 'hr_admin']
+        );
+    }
+
+    match /tenants/{tenantId}/expenses/{ownerUid}/{fileName} {
+      allow read: if hasActiveTenantClaim(tenantId)
+        && (
+          request.auth.uid == ownerUid
+          || request.auth.token.role in ['super_admin', 'finance_approver']
+        );
+      allow write: if hasActiveTenantClaim(tenantId)
+        && request.auth.uid == ownerUid
+        && isAllowedDocOrImage();
+    }
+
+    match /tenants/{tenantId}/company/{allDocs=**} {
+      allow read: if hasActiveTenantClaim(tenantId);
+      allow write: if hasActiveTenantClaim(tenantId)
+        && request.auth.token.role in ['super_admin', 'hr_admin']
+        && request.resource != null
+        && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf')
+        && request.resource.size > 0
+        && request.resource.size <= 20 * 1024 * 1024;
+    }
+  }
+}

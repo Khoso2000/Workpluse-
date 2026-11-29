@@ -1,0 +1,498 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Deny by default)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isPlatformOwner() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/platformAdmins/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function memberPath(tenantId) {
+      return /databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid);
+    }
+
+    function isActiveMember(tenantId) {
+      return isSignedIn()
+        && isValidId(tenantId)
+        && exists(memberPath(tenantId))
+        && get(memberPath(tenantId)).data.status == 'active';
+    }
+
+    function hasRole(tenantId, roles) {
+      return isActiveMember(tenantId)
+        && get(memberPath(tenantId)).data.role in roles;
+    }
+
+    function isTenantSuperAdmin(tenantId) {
+      return hasRole(tenantId, ['super_admin']);
+    }
+
+    function isHrOrSuperAdmin(tenantId) {
+      return hasRole(tenantId, ['super_admin', 'hr_admin']);
+    }
+
+    function isFinanceOrSuperAdmin(tenantId) {
+      return hasRole(tenantId, ['super_admin', 'finance_approver']);
+    }
+
+    function isDeptManagerForDept(tenantId, deptId) {
+      return hasRole(tenantId, ['department_manager'])
+        && deptId is string
+        && get(memberPath(tenantId)).data.departmentId == deptId;
+    }
+
+    function isTenantBaseValid(data, tenantId) {
+      return data.tenantId is string
+        && data.tenantId == tenantId
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && data.createdBy is string
+        && data.createdBy == request.auth.uid;
+    }
+
+    function isTenantUpdateImmutable(tenantId) {
+      return incoming().tenantId == existing().tenantId
+        && incoming().tenantId == tenantId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidDepartment(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'name', 'code', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.keys().hasOnly(['tenantId', 'name', 'code', 'managerUid', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.tenantId == tenantId
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 32
+        && data.status in ['active', 'inactive']
+        && (!('managerUid' in data) || (data.managerUid is string && data.managerUid.size() <= 128));
+    }
+
+    function isValidDesignation(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'title', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.keys().hasOnly(['tenantId', 'title', 'grade', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.tenantId == tenantId
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.status in ['active', 'inactive']
+        && (!('grade' in data) || (data.grade is string && data.grade.size() <= 40));
+    }
+
+    function isValidLeaveRequest(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'employeeId', 'uid', 'category', 'startDate', 'endDate', 'totalDays', 'reason', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.keys().hasOnly(['tenantId', 'employeeId', 'uid', 'departmentId', 'category', 'startDate', 'endDate', 'totalDays', 'reason', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.tenantId == tenantId
+        && data.employeeId is string && isValidId(data.employeeId)
+        && data.uid is string && isValidId(data.uid)
+        && (!('departmentId' in data) || (data.departmentId is string && isValidId(data.departmentId)))
+        && data.category in ['annual', 'sick', 'casual', 'unpaid', 'half_day']
+        && data.startDate is string && data.startDate.size() >= 8 && data.startDate.size() <= 20
+        && data.endDate is string && data.endDate.size() >= 8 && data.endDate.size() <= 20
+        && data.totalDays is number && data.totalDays > 0 && data.totalDays <= 366
+        && data.reason is string && data.reason.size() >= 2 && data.reason.size() <= 600
+        && data.status in ['pending', 'approved', 'rejected', 'cancelled'];
+    }
+
+    function isValidNotificationUpdate(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'recipientUid', 'channel', 'category', 'title', 'body', 'read', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.keys().hasOnly(['tenantId', 'recipientUid', 'channel', 'category', 'title', 'body', 'read', 'status', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.tenantId == tenantId
+        && data.recipientUid is string && isValidId(data.recipientUid)
+        && data.channel in ['in_app', 'whatsapp', 'push']
+        && data.category in ['approval', 'attendance', 'leave', 'pf', 'payroll', 'training', 'system']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 500
+        && data.read is bool
+        && data.status in ['queued', 'sent', 'read', 'failed'];
+    }
+
+    function isValidNotificationPreferences(data, tenantId, uid) {
+      return data.keys().hasAll(['tenantId', 'uid', 'inAppEnabled', 'pushEnabled', 'whatsappEnabled', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.keys().hasOnly(['tenantId', 'uid', 'inAppEnabled', 'pushEnabled', 'whatsappEnabled', 'fcmTokens', 'createdAt', 'updatedAt', 'createdBy'])
+        && data.tenantId == tenantId
+        && data.uid == uid
+        && data.inAppEnabled is bool
+        && data.pushEnabled is bool
+        && data.whatsappEnabled is bool
+        && (!('fcmTokens' in data) || (data.fcmTokens is list && data.fcmTokens.size() <= 10));
+    }
+
+    // 4. Root Collections (Platform & Server-Only Auth/Audit)
+    match /platformAdmins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow list, write: if false;
+    }
+
+    match /phoneIdentities/{phoneKey} {
+      allow read, write: if false;
+    }
+
+    match /otpChallenges/{challengeId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappDeliveries/{deliveryId} {
+      allow read, write: if false;
+    }
+
+    match /platformSubscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow write: if false;
+    }
+
+    match /platformAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow write: if false;
+    }
+
+    // 5. Tenant Root & Subcollections (Strict Active-Member & Role Isolation)
+    match /tenants/{tenantId} {
+      allow get: if isValidId(tenantId) && (isPlatformOwner() || isActiveMember(tenantId));
+      allow list: if isPlatformOwner();
+      allow write: if false;
+
+      match /members/{uid} {
+        allow get: if isValidId(tenantId) && isValidId(uid) && (
+          isPlatformOwner()
+          || isHrOrSuperAdmin(tenantId)
+          || (isActiveMember(tenantId) && request.auth.uid == uid)
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /departments/{departmentId} {
+        allow get: if isValidId(tenantId) && isValidId(departmentId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow create: if isValidId(tenantId) && isValidId(departmentId)
+          && isHrOrSuperAdmin(tenantId)
+          && isTenantBaseValid(incoming(), tenantId)
+          && isValidDepartment(incoming(), tenantId);
+        allow update: if isValidId(tenantId) && isValidId(departmentId)
+          && isHrOrSuperAdmin(tenantId)
+          && isTenantUpdateImmutable(tenantId)
+          && isValidDepartment(incoming(), tenantId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'managerUid', 'status', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /designations/{designationId} {
+        allow get: if isValidId(tenantId) && isValidId(designationId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow create: if isValidId(tenantId) && isValidId(designationId)
+          && isHrOrSuperAdmin(tenantId)
+          && isTenantBaseValid(incoming(), tenantId)
+          && isValidDesignation(incoming(), tenantId);
+        allow update: if isValidId(tenantId) && isValidId(designationId)
+          && isHrOrSuperAdmin(tenantId)
+          && isTenantUpdateImmutable(tenantId)
+          && isValidDesignation(incoming(), tenantId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'grade', 'status', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /employees/{employeeId} {
+        allow get: if isValidId(tenantId) && isValidId(employeeId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /shifts/{shiftId} {
+        allow get: if isValidId(tenantId) && isValidId(shiftId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /attendance/{attendanceId} {
+        allow get: if isValidId(tenantId) && isValidId(attendanceId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || isDeptManagerForDept(tenantId, existing().get('departmentId', ''))
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /leavePolicies/{policyId} {
+        allow get: if isValidId(tenantId) && isValidId(policyId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /leaveRequests/{requestId} {
+        allow get: if isValidId(tenantId) && isValidId(requestId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || isDeptManagerForDept(tenantId, existing().get('departmentId', ''))
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow create: if isValidId(tenantId) && isValidId(requestId)
+          && isActiveMember(tenantId)
+          && isTenantBaseValid(incoming(), tenantId)
+          && isValidLeaveRequest(incoming(), tenantId)
+          && incoming().uid == request.auth.uid
+          && incoming().status == 'pending';
+        allow update: if isValidId(tenantId) && isValidId(requestId)
+          && isActiveMember(tenantId)
+          && isTenantUpdateImmutable(tenantId)
+          && isValidLeaveRequest(incoming(), tenantId)
+          && existing().status == 'pending'
+          && existing().uid == request.auth.uid
+          && incoming().status == 'cancelled'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /pfPolicies/{policyId} {
+        allow get: if isValidId(tenantId) && isValidId(policyId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /pfAccounts/{employeeId} {
+        allow get: if isValidId(tenantId) && isValidId(employeeId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /pfLedger/{transactionId} {
+        allow get: if isValidId(tenantId) && isValidId(transactionId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /pfRequests/{requestId} {
+        allow get: if isValidId(tenantId) && isValidId(requestId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /payrollRuns/{runId} {
+        allow get: if isValidId(tenantId) && isValidId(runId) && isFinanceOrSuperAdmin(tenantId);
+        allow list: if isFinanceOrSuperAdmin(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /payslips/{payslipId} {
+        allow get: if isValidId(tenantId) && isValidId(payslipId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /travelRequests/{requestId} {
+        allow get: if isValidId(tenantId) && isValidId(requestId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /travelSettlements/{settlementId} {
+        allow get: if isValidId(tenantId) && isValidId(settlementId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /trainings/{trainingId} {
+        allow get: if isValidId(tenantId) && isValidId(trainingId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /trainingAttendance/{recordId} {
+        allow get: if isValidId(tenantId) && isValidId(recordId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /expenses/{expenseId} {
+        allow get: if isValidId(tenantId) && isValidId(expenseId) && isActiveMember(tenantId) && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isFinanceOrSuperAdmin(tenantId)
+          || existing().uid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /assets/{assetId} {
+        allow get: if isValidId(tenantId) && isValidId(assetId) && isActiveMember(tenantId) && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().assignedUid == request.auth.uid
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          isHrOrSuperAdmin(tenantId)
+          || existing().assignedUid == request.auth.uid
+        );
+        allow write: if false;
+      }
+
+      match /approvalWorkflows/{workflowId} {
+        allow get: if isValidId(tenantId) && isValidId(workflowId) && isTenantSuperAdmin(tenantId);
+        allow list: if isTenantSuperAdmin(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /approvalRequests/{requestId} {
+        allow get: if isValidId(tenantId) && isValidId(requestId) && isActiveMember(tenantId) && (
+          existing().requesterUid == request.auth.uid
+          || existing().currentApproverUid == request.auth.uid
+          || isTenantSuperAdmin(tenantId)
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          existing().requesterUid == request.auth.uid
+          || existing().currentApproverUid == request.auth.uid
+          || isTenantSuperAdmin(tenantId)
+        );
+        allow write: if false;
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(tenantId) && isValidId(notificationId)
+          && isActiveMember(tenantId)
+          && existing().recipientUid == request.auth.uid;
+        allow list: if isActiveMember(tenantId)
+          && existing().tenantId == tenantId
+          && existing().recipientUid == request.auth.uid;
+        allow update: if isValidId(tenantId) && isValidId(notificationId)
+          && isActiveMember(tenantId)
+          && existing().recipientUid == request.auth.uid
+          && isTenantUpdateImmutable(tenantId)
+          && isValidNotificationUpdate(incoming(), tenantId)
+          && incoming().read == true
+          && incoming().status == 'read'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'status', 'updatedAt']);
+        allow create, delete: if false;
+      }
+
+      match /notificationPreferences/{uid} {
+        allow get: if isValidId(tenantId) && isValidId(uid)
+          && isActiveMember(tenantId)
+          && request.auth.uid == uid;
+        allow list: if false;
+        allow create: if isValidId(tenantId) && isValidId(uid)
+          && isActiveMember(tenantId)
+          && request.auth.uid == uid
+          && isTenantBaseValid(incoming(), tenantId)
+          && isValidNotificationPreferences(incoming(), tenantId, uid);
+        allow update: if isValidId(tenantId) && isValidId(uid)
+          && isActiveMember(tenantId)
+          && request.auth.uid == uid
+          && isTenantUpdateImmutable(tenantId)
+          && isValidNotificationPreferences(incoming(), tenantId, uid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['inAppEnabled', 'pushEnabled', 'whatsappEnabled', 'fcmTokens', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /files/{fileId} {
+        allow get: if isValidId(tenantId) && isValidId(fileId) && isActiveMember(tenantId) && (
+          existing().ownerUid == request.auth.uid
+          || (existing().category in ['cnic_front', 'cnic_back', 'resume', 'contract', 'leave_doc', 'avatar'] && isHrOrSuperAdmin(tenantId))
+          || (existing().category == 'receipt' && isFinanceOrSuperAdmin(tenantId))
+          || existing().category == 'company_doc'
+        );
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId && (
+          existing().ownerUid == request.auth.uid
+          || isHrOrSuperAdmin(tenantId)
+        );
+        allow write: if false;
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(tenantId) && isValidId(logId) && isTenantSuperAdmin(tenantId);
+        allow list: if isTenantSuperAdmin(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+
+      match /settings/{settingId} {
+        allow get: if isValidId(tenantId) && isValidId(settingId) && isActiveMember(tenantId);
+        allow list: if isActiveMember(tenantId) && existing().tenantId == tenantId;
+        allow write: if false;
+      }
+    }
+  }
+}
